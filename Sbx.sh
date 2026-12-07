@@ -14,7 +14,7 @@
 set -Eeuo pipefail
 umask 077
 
-VERSION="1.2"
+VERSION="1.4"
 SBX_HOME="${SBX_HOME:-$HOME/.sbx}"          # contenedores cifrados + metadatos
 SBX_RUN="${SBX_RUN:-$SBX_HOME/run}"         # rootfs descifrado (solo mientras está abierto)
 PREFIX="${PREFIX:-/data/data/com.termux/files/usr}"
@@ -173,7 +173,7 @@ seal(){ # seal <name> <rootfs_dir>  (usa $PASS)
 
 # ---------- Descifrar -> directorio de trabajo ------------------------------
 unseal(){ # unseal <name>  (usa $PASS)
-  local n="$1" run size; run="$(rpath "$n")"; size="$(meta_get "$n" size)"
+  local n="$1" run size; run="${2:-$(rpath "$n")}"; size="$(meta_get "$n" size)"
   mkdir -p "$run"
   info "Descifrando…"
   if ! dec < "$(cpath "$n")" | zstd -dcq | progress "${size:-0}" "Descifrando" | tar -C "$run" -xpf - --numeric-owner 2>/dev/null; then
@@ -204,6 +204,23 @@ authenticate(){ # authenticate <name>
 }
 
 # ---------- proot ------------------------------------------------------------
+# Ejecuta un comando dentro del rootfs con el conjunto MINIMO de binds.
+#   - Nunca se monta $HOME, ~/.sbx, /sdcard ni /data de Termux.
+#   - /sys solo en modo --compat.
+_px(){ # _px <rootfs> <cmd…>
+  local root="$1"; shift
+  local P=(proot --kill-on-exit --link2symlink -0 -r "$root" -w /root
+    -b /dev -b /dev/urandom:/dev/random -b /proc
+    -b "$root/tmp:/dev/shm"
+    -b /proc/self/fd:/dev/fd -b /proc/self/fd/0:/dev/stdin
+    -b /proc/self/fd/1:/dev/stdout -b /proc/self/fd/2:/dev/stderr)
+  [ "${G_COMPAT:-0}" = 1 ] && P+=(-b /sys)
+  unset LD_PRELOAD
+  PROOT_TMP_DIR="${TMPDIR:-$PREFIX/tmp}" "${P[@]}" \
+    /usr/bin/env -i HOME=/root USER=root SBX_NAME="${G_NAME:-sbx}" LANG=C.UTF-8 TERM="${TERM:-xterm-256color}" \
+      PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin "$@"
+}
+
 proot_run(){ # proot_run <rootfs> [cmd…]
   local root="$1"; shift
   # Red: resolv.conf + hosts dentro del rootfs => internet con el DNS del teléfono/público
@@ -213,25 +230,29 @@ proot_run(){ # proot_run <rootfs> [cmd…]
   mkdir -p "$root/etc/profile.d"
   cat > "$root/etc/profile.d/00-sbx-lock.sh" <<'LOCK'
 # Candado SBX: visible aunque .bashrc redefina PS1
+[ -n "${SBX_NAME:-}" ] || SBX_NAME="$(cat /etc/sbx-lock 2>/dev/null)"
 if [ -n "${SBX_NAME:-}" ] && [ -n "${BASH_VERSION:-}" ]; then
   __sbx_lock(){ case "$PS1" in "🔒"*) ;; *) PS1="🔒[sbx:$SBX_NAME] $PS1";; esac; printf '\033]0;🔒 SBX:%s\007' "$SBX_NAME"; }
   PROMPT_COMMAND="__sbx_lock${PROMPT_COMMAND:+;$PROMPT_COMMAND}"
-  printf '\n\033[1;32m🔒 SANDBOX CIFRADO ACTIVO: %s\033[0m\n   Aislado de Termux · datos cifrados al salir · red: compartida\n\n' "$SBX_NAME"
+  printf '\n\033[1;32m🔒 SANDBOX ACTIVO: %s\033[0m\n   Modo: %s · red: compartida con el telefono\n\n' "$SBX_NAME" "$(cat /etc/sbx-mode 2>/dev/null)"
 fi
 LOCK
   echo "$G_NAME" > "$root/etc/sbx-lock"
+  local mode="normal"
+  [ "${G_EPH:-0}" = 1 ] && mode="efimero (se descarta al salir)"
+  [ "${G_USER:-0}" = 1 ] && mode="$mode · usuario no root"
+  echo "$mode" > "$root/etc/sbx-mode"
+
   local cmd=("$@"); [ ${#cmd[@]} -gt 0 ] || cmd=(/bin/bash -l)
   [ -x "$root/bin/bash" ] || { [ ${#cmd[@]} -eq 2 ] && [ "${cmd[0]}" = "/bin/bash" ] && cmd=(/bin/sh -l); }
-  unset LD_PRELOAD
-  PROOT_TMP_DIR="${TMPDIR:-$PREFIX/tmp}" \
-  proot --kill-on-exit --link2symlink -0 -r "$root" -w /root \
-    -b /dev -b /dev/urandom:/dev/random -b /proc -b /sys \
-    -b "$root/tmp:/dev/shm" \
-    -b /proc/self/fd:/dev/fd -b /proc/self/fd/0:/dev/stdin \
-    -b /proc/self/fd/1:/dev/stdout -b /proc/self/fd/2:/dev/stderr \
-    /usr/bin/env -i HOME=/root USER=root SBX_NAME="$G_NAME" LANG=C.UTF-8 TERM="${TERM:-xterm-256color}" \
-      PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
-      "${cmd[@]}"
+
+  if [ "${G_USER:-0}" = 1 ]; then
+    # Crea (una vez) el usuario sin privilegios "sbx" y ejecuta como él
+    _px "$root" /bin/sh -c 'id sbx >/dev/null 2>&1 || useradd -m -s /bin/bash sbx 2>/dev/null || adduser -D -s /bin/sh sbx 2>/dev/null || true' || true
+    if [ $# -eq 0 ]; then cmd=(su -l sbx)
+    else cmd=(su -l sbx -c "$(printf '%q ' "$@")"); fi
+  fi
+  _px "$root" "${cmd[@]}"
 }
 
 FAKEROOT=(); command -v proot >/dev/null 2>&1 && FAKEROOT=(proot --link2symlink -0)
@@ -318,13 +339,22 @@ cmd_create(){
 }
 
 cmd_open(){
-  local name="${1:-}"; [ -n "$name" ] || die "Uso: sbx open <nombre> [-- comando]"; shift || true
-  [ "${1:-}" = "--" ] && shift
+  local name="${1:-}"; [ -n "$name" ] || die "Uso: sbx open <nombre> [--ephemeral] [--user] [--compat] [-- comando]"; shift || true
+  G_EPH=0; G_USER=0; G_COMPAT=0; G_NONET=0
+  while [ $# -gt 0 ]; do case "$1" in
+    --ephemeral|--efimero) G_EPH=1; shift;;
+    --user)    G_USER=1; shift;;
+    --compat)  G_COMPAT=1; shift;;
+    --no-net)  G_NONET=1; shift;;
+    --) shift; break;;
+    *) break;; esac; done
   valid_name "$name"; exists "$name" || die "No existe '$name'"
   need_deps; banner
+  if [ "$(meta_get "$name" type)" = "vm" ]; then need_vm_deps; fi
   local run lock; run="$(rpath "$name")"; lock="$SBX_HOME/$name.lock"
+  if [ "$G_EPH" = 1 ]; then run="$SBX_RUN/$name.eph.$$"; fi
   if [ -f "$lock" ] && kill -0 "$(cat "$lock")" 2>/dev/null; then die "'$name' ya está abierto (pid $(cat "$lock"))"; fi
-  [ -d "$run" ] && { warn "Quedó una sesión previa sin cerrar; se recuperará al volver a cifrar."; }
+  if [ "$G_EPH" != 1 ] && [ -d "$run" ]; then warn "Quedó una sesión previa sin cerrar; se recuperará al volver a cifrar."; fi
 
   local tries=0
   until authenticate "$name"; do
@@ -332,7 +362,7 @@ cmd_open(){
   done
   ok "Contraseña correcta."
   G_NAME="$name"; G_RUN="$run"; G_LOCK="$lock"; G_PASS="$PASS"
-  if [ ! -d "$run" ] || [ -z "$(ls -A "$run" 2>/dev/null)" ]; then unseal "$name"; fi
+  if [ ! -d "$run" ] || [ -z "$(ls -A "$run" 2>/dev/null)" ]; then unseal "$name" "$run"; fi
   echo $$ > "$lock"
 
   # Siempre re-cifrar y limpiar al salir (salida normal, Ctrl+C, cierre de Termux)
@@ -340,7 +370,10 @@ cmd_open(){
     trap - EXIT INT TERM HUP
     echo; info "Cerrando sandbox…"
     PASS="$G_PASS"
-    if seal "$G_NAME" "$G_RUN"; then wipe_dir "$G_RUN"; ok "Datos en claro eliminados."; printf '\033]0;Termux\007'; printf '%s🔐 Sandbox cerrado y cifrado%s\n' "$C" "$N"; else warn "Revisa $G_RUN (no se pudo sellar)"; fi
+    if [ "$G_EPH" = 1 ]; then
+      wipe_dir "$G_RUN"; printf '\033]0;Termux\007'
+      ok "Sesion efimera descartada: ningun cambio se guardo."
+    elif seal "$G_NAME" "$G_RUN"; then wipe_dir "$G_RUN"; ok "Datos en claro eliminados."; printf '\033]0;Termux\007'; printf '%s🔐 Sandbox cerrado y cifrado%s\n' "$C" "$N"; else warn "Revisa $G_RUN (no se pudo sellar)"; fi
     rm -f "$G_LOCK"
   }
   trap _close EXIT; trap 'exit 130' INT TERM HUP
@@ -348,7 +381,11 @@ cmd_open(){
   printf '\033]0;🔒 SBX:%s\007' "$name"
   printf '%s%s 🔒 SANDBOX ACTIVO: %s %s\n' "$G" "$BO" "$name" "$N"
   ok "Internet: comparte la red del teléfono · escribe 'exit' para salir"
-  proot_run "$run" "$@" || true
+  if [ "$(meta_get "$name" type)" = "vm" ]; then
+    vm_run "$run" || true
+  else
+    proot_run "$run" "$@" || true
+  fi
 }
 
 cmd_close(){ # recuperar sesión colgada: re-cifra y limpia
@@ -401,7 +438,13 @@ ${BO}Comandos${N}
   create  <nombre> [--distro nethunter|debian|ubuntu|alpine|archlinux|…]
                    [--url URL_rootfs.tar.xz] [--file rootfs.tar.*]
                    [--max-attempts N] [--no-selfdestruct]
-  open    <nombre> [-- comando]   Descifra, abre shell, re-cifra al salir
+  vm-create <nombre> [--url URL|--file img] [--size 8G]   Crea una VM QEMU cifrada
+  open    <nombre> [--ephemeral] [--user] [--compat] [--no-net] [-- comando]
+                          Descifra, abre shell, re-cifra al salir
+                          --ephemeral  descarta TODOS los cambios al salir
+                          --user       entra como usuario sin privilegios
+                          --compat     monta /sys (menos aislamiento)
+                          --no-net     VM sin red
   close   <nombre>                Recupera/re-cifra una sesión que quedó abierta
   list                            Lista sandboxes
   passwd  <nombre>                Cambia la contraseña
@@ -416,6 +459,88 @@ ${BO}Ejemplos${N}
 
 Datos en: $SBX_HOME
 EOF
+}
+
+
+# =============================================================================
+#  MODO VM (QEMU): aislamiento real con maquina virtual
+#  - El guest NO comparte kernel, procesos ni sistema de archivos con Termux.
+#  - Disco cifrado en reposo igual que los sandboxes proot (mismo contenedor .sbx).
+#  - Red en modo usuario (SLIRP): internet sin exponer servicios del telefono;
+#    con --no-net la VM queda sin red.
+# =============================================================================
+VM_DEFAULT_URL="https://cloud.debian.org/images/cloud/bookworm/latest/debian-12-nocloud-arm64.qcow2"
+
+need_vm_deps(){
+  local c missing=0
+  for c in qemu-system-aarch64 qemu-img; do command -v "$c" >/dev/null 2>&1 || missing=1; done
+  [ -f "$PREFIX/share/qemu/edk2-aarch64-code.fd" ] || missing=1
+  [ $missing -eq 0 ] && return 0
+  warn "Faltan paquetes de QEMU"
+  command -v pkg >/dev/null 2>&1 || die "Instala: qemu-system-aarch64-headless qemu-utils qemu-common ovmf"
+  local log; log="$(mktemp)"
+  { pkg install -y qemu-system-aarch64-headless qemu-utils qemu-common ovmf >"$log" 2>&1; } || {
+    tail -8 "$log" >&2; rm -f "$log"
+    die "No se pudo instalar QEMU. Prueba: pkg update && pkg install qemu-system-aarch64-headless qemu-utils qemu-common ovmf"; }
+  rm -f "$log"
+}
+
+cmd_vm_create(){
+  local name="${1:-}" url="" file="" size="" max="$DEFAULT_MAX_ATTEMPTS" sd=1
+  [ -n "$name" ] || die "Uso: sbx vm-create <nombre> [--url URL|--file imagen.qcow2] [--size 8G] [--max-attempts N] [--no-selfdestruct]"
+  shift; valid_name "$name"
+  while [ $# -gt 0 ]; do case "$1" in
+    --url) url="$2"; shift 2;;
+    --file) file="$2"; shift 2;;
+    --size) size="$2"; shift 2;;
+    --max-attempts) max="$2"; shift 2;;
+    --no-selfdestruct) sd=0; shift;;
+    *) die "Opcion desconocida: $1";; esac; done
+  exists "$name" && die "Ya existe '$name'"
+  need_deps; need_vm_deps; mkdir -p "$SBX_HOME" "$SBX_RUN"; banner
+  info "Creando VM cifrada ${BO}$name${N} (QEMU aarch64)"
+  ask_new_pass
+  local run tmpd; run="$(rpath "$name")"; wipe_dir "$run"; mkdir -p "$run"
+  tmpd="$(mktemp -d "$SBX_HOME/.dl.XXXXXX")"
+  trap 'wipe_dir "$tmpd"; wipe_dir "$run"' EXIT
+  if [ -n "$file" ]; then
+    [ -f "$file" ] || die "No existe: $file"; cp "$file" "$run/disk.img"
+  else
+    url="${url:-$VM_DEFAULT_URL}"; fetch_tarball "$url" "$run/disk.img"
+  fi
+  local fmt; fmt="$(qemu-img info "$run/disk.img" 2>/dev/null | awk '/file format/{print $3}')"
+  [ -n "$fmt" ] || die "Imagen de disco no reconocida por qemu-img"
+  if [ "$fmt" != "qcow2" ]; then
+    spin "Convirtiendo a qcow2" qemu-img convert -O qcow2 "$run/disk.img" "$run/disk.qcow2" || die "Conversion fallida"
+    rm -f "$run/disk.img"
+  else mv "$run/disk.img" "$run/disk.qcow2"; fi
+  if [ -n "$size" ]; then spin "Ampliando disco a $size" qemu-img resize "$run/disk.qcow2" "$size" || die "No se pudo ampliar"; fi
+  seal "$name" "$run"
+  meta_set "$name" type vm; meta_set "$name" distro "vm-qemu"
+  meta_set "$name" max_attempts "$max"; meta_set "$name" selfdestruct "$sd"; meta_set "$name" attempts 0
+  meta_set "$name" created "$(date -Iseconds)"
+  wipe_dir "$run"; trap - EXIT; wipe_dir "$tmpd"
+  ok "VM lista. Abrela con:  ${BO}bash sbx.sh open $name${N}"
+  warn "Imagen nocloud de Debian: entra como root SIN contrasena. Ejecuta 'passwd' dentro de la VM."
+}
+
+# Lanza la VM. $1 = directorio con disk.qcow2
+vm_run(){
+  local d="$1" accel cpu fw net
+  fw="$PREFIX/share/qemu/edk2-aarch64-code.fd"
+  [ -f "$d/efi.img" ] || { truncate -s 64m "$d/efi.img"; dd if="$fw" of="$d/efi.img" conv=notrunc status=none; }
+  if [ -r /dev/kvm ] && [ -w /dev/kvm ]; then accel="kvm"; cpu="host"; info "KVM disponible: aceleracion por hardware"
+  else accel="tcg"; cpu="max"; warn "Sin KVM: emulacion por software (lenta pero maximo aislamiento)."; fi
+  net="user,id=n0"; [ "${G_NONET:-0}" = 1 ] && net="user,id=n0,restrict=on"
+  local snap=(); [ "${G_EPH:-0}" = 1 ] && snap=(-snapshot)
+  printf '%s%s 🔒 VM ACTIVA: %s %s\n' "$G" "$BO" "$G_NAME" "$N"
+  info "Salir de la consola QEMU: Ctrl+A y luego X  (o 'poweroff' dentro de la VM)"
+  [ "${G_NONET:-0}" = 1 ] && info "Red de la VM: DESACTIVADA"
+  qemu-system-aarch64 -M virt -accel "$accel" -cpu "$cpu" \
+    -m "${SBX_VM_MEM:-1024}" -smp "${SBX_VM_CPUS:-2}" -nographic \
+    -drive if=pflash,format=raw,file="$d/efi.img" \
+    -drive file="$d/disk.qcow2",if=virtio,format=qcow2 "${snap[@]}" \
+    -netdev "$net" -device virtio-net-pci,netdev=n0 -device virtio-rng-pci
 }
 
 # =============================================================================
@@ -445,10 +570,22 @@ pick_sandbox(){ # imprime el nombre elegido en stdout (el menu va a stderr)
 }
 
 menu_create(){
-  local name d url file max sd choice
+  local name d url file max sd choice kind
   local args=()
   name="$(tty_read "  Nombre del sandbox: ")"
   if [ -z "$name" ]; then return 0; fi
+  echo "  Tipo:"
+  echo "   ${C}1)${N} Contenedor proot (rapido, aislamiento basico)"
+  echo "   ${C}2)${N} Maquina virtual QEMU (aislamiento real, mas lenta)"
+  kind="$(tty_read "  Opcion [1]: ")"
+  if [ "${kind:-1}" = "2" ]; then
+    url="$(tty_read "  URL de imagen qcow2 arm64 (Enter = Debian nocloud): ")"
+    [ -n "$url" ] && args+=(--url "$url")
+    sd="$(tty_read "  Tamano de disco, ej. 8G (Enter = el de la imagen): ")"
+    [ -n "$sd" ] && args+=(--size "$sd")
+    ( cmd_vm_create "$name" "${args[@]}" ) || true
+    return 0
+  fi
   echo "  Distro:"
   echo "   ${C}1)${N} NetHunter / Kali (arm64)"
   echo "   ${C}2)${N} Debian"
@@ -488,6 +625,24 @@ cmd_list_compact(){
   if [ $any -eq 0 ]; then echo "   ${D}(ninguno todavia)${N}"; fi
 }
 
+menu_open(){
+  local n="$1" m
+  echo "  Modo de apertura:"
+  echo "   ${C}1)${N} Normal (se guardan los cambios)"
+  echo "   ${C}2)${N} Efimero (descarta todo al salir; para codigo dudoso)"
+  echo "   ${C}3)${N} Usuario sin privilegios"
+  echo "   ${C}4)${N} Efimero + usuario sin privilegios"
+  echo "   ${C}5)${N} Efimero y SIN RED (VM: sin red; proot: sin cambios de red)"
+  m="$(tty_read "  Opcion [1]: ")"
+  case "${m:-1}" in
+    2) ( cmd_open "$n" --ephemeral ) || true;;
+    3) ( cmd_open "$n" --user ) || true;;
+    4) ( cmd_open "$n" --ephemeral --user ) || true;;
+    5) ( cmd_open "$n" --ephemeral --no-net ) || true;;
+    *) ( cmd_open "$n" ) || true;;
+  esac
+}
+
 menu_export(){
   local n="$1" dst
   dst="$(tty_read "  Destino [$HOME/$n.sbx.bak]: ")"
@@ -514,7 +669,7 @@ menu_main(){
     op="$(tty_read "  > ")"
     n=""
     case "$op" in
-      1) echo; if n="$(pick_sandbox)"; then ( cmd_open "$n" ) || true; fi; pause;;
+      1) echo; if n="$(pick_sandbox)"; then menu_open "$n"; fi; pause;;
       2) echo; menu_create; pause;;
       3) echo; if n="$(pick_sandbox)"; then ( cmd_close "$n" ) || true; fi; pause;;
       4) echo; if n="$(pick_sandbox)"; then ( cmd_passwd "$n" ) || true; fi; pause;;
@@ -529,6 +684,7 @@ menu_main(){
 case "${1:-menu}" in
   menu) menu_main;;
   create) shift; cmd_create "$@";;
+  vm-create|vm) shift; cmd_vm_create "$@";;
   open|start|login) shift; cmd_open "$@";;
   close) shift; cmd_close "$@";;
   list|ls) cmd_list;;
