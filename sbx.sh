@@ -40,8 +40,11 @@ cat <<EOF
 ${C}${BO}  ┌─────────────────────────────────────────┐
   │   🔐  SBX · Encrypted Sandbox  v$VERSION       │
   │   Termux · NetHunter · Debian · Ubuntu  │
-  └─────────────────────────────────────────┘${N}
+  └─────────────────────────────────────────┘
+  BY:Growthhacking3.0
+  ${N}
 EOF
+
 }
 
 # Spinner animado para tareas sin tamaño conocido: spin "mensaje" comando...
@@ -547,7 +550,6 @@ ${BO}Comandos${N}
                    [--max-attempts N] [--no-selfdestruct]
   vm-create <nombre> [--distro debian|ubuntu|alpine|kali] [--url URL|--file img]
                      [--size 8G] [--no-seed]   Crea una VM QEMU cifrada
-  log <nombre> [--copy]           Registro de la ultima sesion de una VM (--copy lo copia al portapapeles)
   doctor                          Diagnostico: dependencias, KVM, espacio, integridad del script
   vm-stop <nombre> [--force]      Apaga una VM en ejecucion (tambien: 'salir' dentro de la VM)
   open    <nombre> [--ephemeral] [--user] [--compat] [--no-net] [-- comando]
@@ -824,10 +826,7 @@ vm_run(){
     echo "   - La VM tambien alcanza servicios del telefono en 10.0.2.2: no dejes nada sensible escuchando."
     echo
   fi
-  : > "$SBX_HOME/logs/vm-$G_NAME.steps" 2>/dev/null || true
-  vm_step "notificacion (Termux:API)"
   vm_notify_on "$G_NAME"
-  vm_step "notificacion ok; preparando QEMU"
   local rc=0 dbg=() barpid="" rows=24 slog="$d/serial.log"
   : > "$slog"
   local gate=0
@@ -836,11 +835,6 @@ vm_run(){
     dbg=(-d guest_errors,unimp -D "$SBX_HOME/qemu-debug.log")
     info "DEBUG: registro de QEMU en $SBX_HOME/qemu-debug.log"
   fi
-  local lf logdir="$SBX_HOME/logs" syncpid=""
-  mkdir -p "$logdir"; lf="$(vm_logfile "$G_NAME")"
-  [ -f "$lf" ] && mv -f "$lf" "$lf.prev" 2>/dev/null; rm -f "$lf.boot"
-  vm_log_header "$lf" "$G_NAME" "$accel" "$cpu" "$vmem" "$vcpus"
-  vm_log_sync "$slog" "$lf.boot" & syncpid=$!
   local wdpid=""
   ( sleep 150; if [ ! -s "$slog" ]; then
       printf '\n[!] 150 s sin salida de la VM. En emulacion el firmware UEFI tarda mucho. Si sigue igual:\n    - cierra con Ctrl+A y X, y reintenta con menos recursos: SBX_VM_CPUS=1 SBX_VM_MEM=384\n    - o usa un proot (Debian/Alpine/Kali) en vez de VM: es inmediato sin KVM.\n' >&2
@@ -852,22 +846,14 @@ vm_run(){
     -drive if=pflash,format=raw,file="$d/efi.img"
     -drive file="$d/disk.qcow2",if=virtio,format=qcow2 "${snap[@]}" "${seedargs[@]}" "${toolargs[@]}"
     "${netargs[@]}" -device virtio-rng-pci)
-  { printf 'cmd: qemu-system-aarch64'; printf ' %q' "${qargs[@]}"; echo; echo "--- inicio $(date +%T) ---"; } >> "$lf" 2>/dev/null || true
-  vm_step "lanzando QEMU"
   local t_start=$SECONDS
   if [ "$gate" = 1 ]; then
     info "Mostrando barra de arranque; la consola aparece sola al estar lista (SBX_SHOWBOOT=1 para ver todo el texto)."
-    TMPDIR="$d" qemu-system-aarch64 "${qargs[@]}" 2> >(tee -a "$lf" >&2) | vm_gate "$slog" "$G_NAME" "$(kvm_plain)" "$(vm_boot_base "$G_NAME")" "$lf" || rc=$?
+    TMPDIR="$d" qemu-system-aarch64 "${qargs[@]}" 2>/dev/null | vm_gate "$slog" "$G_NAME" "$(kvm_plain)" "$(vm_boot_base "$G_NAME")" "" || rc=$?
   else
-    TMPDIR="$d" qemu-system-aarch64 "${qargs[@]}" 2> >(tee -a "$lf" >&2) || rc=$?
+    TMPDIR="$d" qemu-system-aarch64 "${qargs[@]}" 2>/dev/null || rc=$?
   fi
-  kill "$syncpid" 2>/dev/null || true; wait "$syncpid" 2>/dev/null || true
-  { echo "--- fin: codigo de salida $rc · duracion $((SECONDS-t_start)) s ---"
-    echo "--- consola (solo hasta el login; lo que escribes despues no se guarda) ---"
-    vm_boot_part "$slog"; } >> "$lf" 2>/dev/null || true
-  rm -f "$lf.boot"
-  echo; info "Registro guardado: $lf   (ver: bash sbx.sh log $G_NAME)"
-  if [ "$rc" != 0 ]; then warn "QEMU termino con error $rc. Ultimas lineas del registro:"; tail -n 8 "$lf" | sed 's/^/    /'; fi
+  if [ "$rc" != 0 ]; then warn "QEMU termino con error $rc."; fi
   kill "$wdpid" 2>/dev/null || true; wait "$wdpid" 2>/dev/null || true
   if [ "${G_NONET:-0}" != 1 ]; then
     echo; warn "Esta sesion tuvo internet. Para ejecutar el codigo descargado, reabre la VM con la red desactivada (--no-net)."
@@ -1175,50 +1161,6 @@ tools_prepare_vm(){ # tools_prepare_vm <dir_vm>  -> crea <dir>/tools.iso
 }
 
 # ---- Registro de diagnostico de VM (nunca guarda lo que escribes en la consola) ----
-vm_step(){ mkdir -p "$SBX_HOME/logs" 2>/dev/null; echo "[$(date +%T)] $*" >> "$SBX_HOME/logs/vm-$G_NAME.steps" 2>/dev/null || true; }
-vm_logfile(){ echo "$SBX_HOME/logs/vm-$1.log"; }
-vm_boot_part(){ # parte del log serie hasta el login (o las ultimas 300 lineas si nunca llego)
-  local f="$1"; [ -s "$f" ] || return 0
-  if grep -aq 'login:' "$f" 2>/dev/null; then sed -n '1,/login:/p' "$f" | tail -n 400
-  else tail -n 300 "$f"; fi | tr -d '\000' | sed 's/\x1b\[[0-9;?]*[a-zA-Z]//g'
-}
-vm_log_header(){ # vm_log_header <logfile> <nombre> <accel> <cpu> <mem> <cpus>
-  local lf="$1"
-  {
-    echo "=== SBX VM log · $(date '+%F %T %z') · script v$VERSION ==="
-    echo "vm=$2 distro=$(meta_get "$2" distro) accel=$3 cpu=$4 mem=${5}MB cpus=$6 red=$([ "${G_NONET:-0}" = 1 ] && echo NO || echo SI) efimero=${G_EPH:-0} seccomp=${G_SECCOMP:-0}"
-    echo "kvm: $(kvm_plain)"
-    echo "qemu: $(qemu-system-aarch64 --version 2>/dev/null | head -1)"
-    echo "uname: $(uname -srm)"
-    echo "android: $(getprop ro.build.version.release 2>/dev/null) · modelo: $(getprop ro.product.model 2>/dev/null) · soc: $(getprop ro.soc.model 2>/dev/null)"
-    echo "cpus=$(nproc 2>/dev/null) · RAM libre=$(mem_avail_mb) MB · espacio libre=$(( $(free_bytes "$SBX_HOME")/1048576 )) MB"
-  } > "$lf" 2>&1
-}
-vm_log_sync(){ # vm_log_sync <serial.log> <logfile.boot>: copia periodica de la parte de arranque (por si Android mata Termux)
-  local slog="$1" out="$2"
-  while sleep 5; do
-    vm_boot_part "$slog" > "$out.tmp" 2>/dev/null && mv -f "$out.tmp" "$out" 2>/dev/null
-    grep -aq 'login:' "$slog" 2>/dev/null && break
-  done
-}
-cmd_log(){ # sbx log [nombre] [--copy]
-  local n="" copy=0 a lf
-  for a in "$@"; do case "$a" in --copy) copy=1;; *) n="$a";; esac; done
-  if [ -z "$n" ]; then
-    echo "Registros disponibles en $SBX_HOME/logs:"; ls -1 "$SBX_HOME/logs" 2>/dev/null | sed 's/^/  /' || true
-    echo; echo "Uso: bash sbx.sh log <nombre> [--copy]"; return 0
-  fi
-  lf="$(vm_logfile "$n")"
-  [ -f "$lf" ] || [ -f "$lf.boot" ] || [ -f "$SBX_HOME/logs/vm-$n.steps" ] || die "No hay registro para '$n' (abre la VM primero)."
-  if [ -f "$SBX_HOME/logs/vm-$n.steps" ]; then echo "--- pasos del script ---"; cat "$SBX_HOME/logs/vm-$n.steps"; echo; fi
-  [ -f "$lf" ] && cat "$lf"
-  if [ -f "$lf.boot" ]; then echo; echo "--- arranque (copia parcial: la sesion no termino con normalidad) ---"; cat "$lf.boot"; fi
-  if [ "$copy" = 1 ]; then
-    if command -v termux-clipboard-set >/dev/null 2>&1; then { [ -f "$lf" ] && cat "$lf"; [ -f "$lf.boot" ] && cat "$lf.boot"; } | timeout 5 termux-clipboard-set && ok "Registro copiado al portapapeles."
-    else warn "Instala termux-api (pkg install termux-api) para copiar al portapapeles."; fi
-  fi
-  echo; info "Archivo: $lf"
-}
 fmt_t(){ printf '%02d:%02d' $(($1/60)) $(($1%60)); }
 
 # Barra de arranque con etapas y tiempo restante estimado.
@@ -1515,7 +1457,6 @@ menu_main(){
     echo "   ${C}6)${N} ☠  Destruir sandbox"
     echo "   ${C}7)${N} ⏻  Apagar una VM en ejecucion"
     echo "   ${C}8)${N} 🩺 Diagnostico del sistema"
-    echo "   ${C}9)${N} 📄 Ver registro de una VM"
     echo "   ${C}0)${N} Salir"
     echo
     op="$(tty_read "  > ")"
@@ -1529,7 +1470,6 @@ menu_main(){
       6) echo; if n="$(pick_sandbox)"; then ( cmd_destroy "$n" ) || true; fi; pause;;
       7) echo; menu_vm_stop; pause;;
       8) echo; ( cmd_doctor ) || true; pause;;
-      9) echo; if n="$(pick_sandbox)"; then ( cmd_log "$n" ) || true; fi; pause;;
       0|q|Q) echo "Hasta luego 👋"; exit 0;;
       *) ;;
     esac
@@ -1542,7 +1482,6 @@ case "${1:-menu}" in
   vm-create|vm) shift; cmd_vm_create "$@";;
   vm-stop) shift; cmd_vm_stop "$@";;
   doctor|check) cmd_doctor;;
-  log|logs) shift; cmd_log "$@";;
   open|start|login) shift; cmd_open "$@";;
   close) shift; cmd_close "$@";;
   list|ls) cmd_list;;
